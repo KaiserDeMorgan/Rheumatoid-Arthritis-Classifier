@@ -7,7 +7,8 @@ Preprocessing pipeline for the raw "Digital Knee X-ray Images" dataset
 
 ASSUMPTIONS ABOUT FOLDER STRUCTURE (adjust if yours differs):
 This dataset is commonly distributed as folder-per-class, sometimes with
-two separate expert gradings, e.g.:
+an extra grouping folder above the label folders - either two separate
+expert gradings, or a train/val/test/auto_test split, e.g.:
 
     root/
       MedicalExpert-I/
@@ -22,6 +23,26 @@ two separate expert gradings, e.g.:
         2/
         3/
         4/
+
+    root/
+      train/
+        0/
+        1/
+        2/
+        3/
+        4/
+      val/
+        0/
+        ...
+      test/
+        ...
+      auto_test/
+        ...
+
+Either way, the folder immediately above each label folder (if any) is
+preserved as its own subfolder in the output - so a pre-split dataset
+stays split (output/train/0/, output/val/0/, ...) instead of getting
+merged back into one pool.
 
 If your download instead has a flat folder of images + a CSV mapping
 filename -> label, use --labels-csv instead of relying on folder names
@@ -40,7 +61,7 @@ WHAT THIS PIPELINE DOES, PER IMAGE:
   5. Resize to a consistent size (default 224x224)
   6. Normalize pixel values to [0, 1]
   7. Save as .png into an organized output folder, plus write a manifest
-     CSV: filepath, label, source_expert (if applicable), orig_size
+     CSV: filepath, label, group (if applicable), orig_size
 
 USAGE:
     python preprocess_knee_xrays.py --input /path/to/raw/dataset --output /path/to/processed --mode folders
@@ -262,10 +283,12 @@ def collect_folder_mode(input_dir: Path):
     "4Severe" - the common naming in the Gornale/Patravali Digital Knee
     X-ray Images dataset.
 
-    Also handles an optional expert-name folder above the label folder
-    (e.g. MedicalExpert-I/0Normal/...).
+    Also handles an optional grouping folder above the label folder -
+    could be an expert name (MedicalExpert-I/0Normal/...) or a dataset
+    split (train/0/...). Whatever it's named, it's returned as-is and
+    later preserved as its own output subfolder.
 
-    Returns list of (filepath, label, source_expert_or_None)
+    Returns list of (filepath, label, group_or_None)
     """
     import re
     label_pattern = re.compile(r"^([0-4])")
@@ -282,9 +305,9 @@ def collect_folder_mode(input_dir: Path):
             continue
         label = int(match.group(1))
 
-        # if there's an expert-name folder above the label folder, capture it
-        expert = path.parent.parent.name if path.parent.parent != input_dir else None
-        items.append((path, label, expert))
+        # if there's a grouping folder above the label folder, capture it
+        group = path.parent.parent.name if path.parent.parent != input_dir else None
+        items.append((path, label, group))
 
     return items
 
@@ -364,13 +387,13 @@ def main():
     manifest_path = output_dir / "manifest.csv"
     manifest_file = open(manifest_path, "w", newline="")
     manifest_writer = csv.writer(manifest_file)
-    manifest_writer.writerow(["filepath", "label", "source_expert", "orig_height", "orig_width", "was_split"])
+    manifest_writer.writerow(["filepath", "label", "group", "orig_height", "orig_width", "was_split"])
 
-    per_class_counts = {i: 0 for i in range(5)}
+    per_group_class_counts = {}
     failed = 0
     split_count = 0
 
-    for i, (path, label, expert) in enumerate(items, 1):
+    for i, (path, label, group) in enumerate(items, 1):
         orig_img = load_grayscale(path)
         if orig_img is None:
             failed += 1
@@ -382,19 +405,19 @@ def main():
             failed += 1
             continue
 
-        class_dir = output_dir / str(label)
-        class_dir.mkdir(exist_ok=True)
+        class_dir = (output_dir / group / str(label)) if group else (output_dir / str(label))
+        class_dir.mkdir(parents=True, exist_ok=True)
 
         for tag, processed in results:
             suffix = f"_{tag}" if tag else ""
-            out_name = f"{expert + '_' if expert else ''}{path.stem}{suffix}.png"
+            out_name = f"{path.stem}{suffix}.png"
             out_path = class_dir / out_name
 
             if not args.dry_run:
                 cv2.imwrite(str(out_path), processed)
 
-            manifest_writer.writerow([str(out_path), label, expert or "", orig_h, orig_w, was_split])
-            per_class_counts[label] += 1
+            manifest_writer.writerow([str(out_path), label, group or "", orig_h, orig_w, was_split])
+            per_group_class_counts.setdefault(group, {i: 0 for i in range(5)})[label] += 1
 
         if was_split:
             split_count += 1
@@ -410,8 +433,10 @@ def main():
     if args.split_lr == "auto":
         print(f"Auto-detected as bilateral and split: {split_count} / {len(items)}")
     print("Class distribution:")
-    for cls, count in per_class_counts.items():
-        print(f"  Grade {cls}: {count}")
+    for group, class_counts in per_group_class_counts.items():
+        label_prefix = f"{group}/" if group else ""
+        for cls, count in class_counts.items():
+            print(f"  {label_prefix}Grade {cls}: {count}")
     print(f"\nManifest written to: {manifest_path}")
     if args.dry_run:
         print("This was a DRY RUN - no output images were written.")
